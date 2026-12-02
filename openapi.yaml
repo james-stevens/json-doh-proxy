@@ -1,0 +1,1208 @@
+openapi: 3.1.0
+info:
+  title: JSON DoH proxy
+  version: "1.0"
+  summary: DNS over HTTPS proxy with a JSON body and a DNS wire body.
+  license:
+    name: MIT
+    identifier: MIT
+  description: |
+    HTTP API of this DNS-over-HTTPS proxy. `version` is the `v1.0` in `/dns/api/v1.0/`.
+    The process does not publish any other API version.
+
+    A successful lookup returns either a JSON document in the style of the Google
+    public DNS JSON API (and the similar Cloudflare JSON API), or a DNS wire
+    message. The JSON document adds fields this service defines itself. Those
+    fields, and the parameters that do not follow the Google JSON API, are marked
+    **Extension** or **Divergence** in the description of each one.
+
+    `/resolv` and `/dns/api/v1.0/resolv` are the same Flask view. `/` and
+    `/dns/api/v1.0/` return welcome strings. `GET`, `HEAD` and `OPTIONS` on
+    `/dns/api/v1.0` (no trailing slash) redirect to the slashed path.
+
+    The resolver list used when a request omits `servers` is the `DOH_SERVERS`
+    environment variable if it was set when the process started, otherwise
+    `8.8.8.8,8.8.4.4`. `DOH_SYSLOG_SERVER`, when set to a value other than `-`,
+    writes a syslog line for each query. If that write raises `OSError`,
+    `TypeError`, `ValueError` or `dns.exception.DNSException`, the response is
+    HTTP 400 and `error` is the exception message.
+
+    The Flask application sets no CORS header. The nginx configuration shipped
+    with the container (`etc/nginx.conf`) adds `Access-Control-Allow-Origin: *`
+    on the responses it proxies. The development server (`python/wsgi.py` on
+    port 5000) does not.
+
+    There is no authentication. A path this process does not register, including
+    `/resolv/`, is Flask's HTML 404 page (`text/html; charset=utf-8`).
+
+externalDocs:
+  description: Google JSON DNS API, the JSON shape this proxy extends.
+  url: https://developers.google.com/speed/public-dns/docs/doh/json
+
+# The process does not authenticate callers. An empty list says so explicitly.
+security: []
+
+servers:
+  - url: http://127.0.0.1:5000
+    description: Development server started by `python/wsgi.py`.
+  - url: http://127.0.0.1
+    description: "nginx on port 80 in the container. That nginx adds `Access-Control-Allow-Origin: *`."
+
+tags:
+  - name: Resolution
+    description: DNS lookup. Both lookup paths call one view.
+  - name: Service
+    description: Plain-text welcome resources. The body is served as HTML.
+
+paths:
+  /resolv:
+    description: &resolve-description |
+      Look up a DNS name. This path and `/dns/api/v1.0/resolv` call the same view.
+
+      **Which input is read.** The first match wins:
+
+      1. When the `Content-Type` header is exactly `application/dns-message`
+         (that spelling and case, and no parameters such as `charset`), the
+         body is a DNS wire message. The query string and any form body are ignored.
+      2. Otherwise, when the body has form fields (`application/x-www-form-urlencoded`
+         or `multipart/form-data`), those fields are read and the query string is ignored.
+      3. Otherwise the query string is read.
+
+      An `application/json` body is not parsed. A header of `application/dns-json`
+      is not a wire request and is not a form. Unknown fields are ignored. When a
+      field is repeated, the first value is used. The `Accept` header does not
+      select the response type.
+
+      **JSON lookup.** The view reads `name`, `type`, `servers`, `ct`, `cd`,
+      `do`, `rd`, `dnssec` and `raw`. It builds a new class `IN` query. It does
+      not forward a client DNS message, because the client did not send one.
+      The EDNS UDP payload size on that query is 30000. A non-zero `cd`, `do` or
+      `dnssec` sets the EDNS DNSSEC OK (DO) bit.
+
+      **Wire lookup.** Only the first question is used, and only its name and
+      type. The view builds a new class `IN` query with the RD bit set and an
+      EDNS UDP payload size of 30000. Header bit `0x0040` on the request sets
+      the EDNS DO bit. The RD bit and the Checking Disabled bit (`0x0010`) on
+      the request are not copied onto the upstream query. The HTTP response is
+      that upstream DNS message with its first two bytes replaced by the
+      request's DNS request id (the 16-bit ID in the client's DNS header). The
+      response `Content-Type` is `application/dns-message`, with no `charset`.
+      A wire body that `dns.message.from_wire` rejects, or a message with no
+      question, is an HTML 500.
+
+      **Upstream transport.** The query is sent by UDP to every selected server.
+      The DNS request id is a random 16-bit value, drawn again when the draw is
+      zero. Datagrams whose request id does not match are ignored and the wait
+      continues. The first datagram whose request id matches is decoded. If that
+      message has the QR bit clear, the lookup stops and the status is 400 with
+      `error` equal to `No valid answer received`; the view does not wait for a
+      later datagram. There are up to five UDP attempts, waiting 1, 2, 3, 4 and
+      then 6 seconds. If none of the sends succeeds, the lookup stops without
+      further attempts and the same 400 is returned. When the matching reply has
+      the TC bit set, the same question is sent over TCP to that peer and port,
+      and the TCP message replaces the UDP reply. The TCP socket waits 5 seconds
+      for the first read and 0.2 seconds for each further read. A TCP connection
+      failure, or a read that is not a full DNS message, is an HTML 500. When no
+      acceptable reply arrives, the status is 400 and the JSON `error` is
+      `No valid answer received`.
+
+      HTTP 200 is used for a DNS reply whose RCODE is `NXDOMAIN`, `SERVFAIL` or
+      any other DNS failure. That RCODE is the JSON `Status`. HTTP 400 is a
+      problem in the request, or no usable reply.
+
+      **JSON error order.** For a JSON lookup the first failure wins: an unacceptable
+      `type`; then a `servers` token that fails the host or address check; then a
+      missing `name`; then a `name` that is not a valid name. A `servers` token
+      that passes that check and then fails `socket.gethostbyname` is an HTML 500,
+      not a JSON 400.
+
+      JSON object keys are sorted alphabetically (Flask's JSON provider has
+      `sort_keys` enabled). `jsonify` appends a trailing newline. The
+      `Content-Type` is `application/json` with no `charset`.
+
+    get: &resolve-get
+      tags: [Resolution]
+      operationId: resolveGet
+      summary: Resolve a DNS name
+      description: |
+        Runs the lookup described on this path. `GET` is the usual JSON form
+        (`/resolv?name=example.com`). `GET` also honours a wire body when
+        `Content-Type` is exactly `application/dns-message`.
+      parameters: &resolve-parameters
+        - $ref: "#/components/parameters/name"
+        - $ref: "#/components/parameters/type"
+        - $ref: "#/components/parameters/servers"
+        - $ref: "#/components/parameters/ct"
+        - $ref: "#/components/parameters/cd"
+        - $ref: "#/components/parameters/do"
+        - $ref: "#/components/parameters/rd"
+        - $ref: "#/components/parameters/dnssec"
+        - $ref: "#/components/parameters/raw"
+      responses: &resolve-responses
+        "200":
+          $ref: "#/components/responses/ResolveOk"
+        "400":
+          $ref: "#/components/responses/JsonError"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+    head: &resolve-head
+      tags: [Resolution]
+      operationId: resolveHead
+      summary: Resolve a DNS name and return headers only
+      description: |
+        Flask implements `HEAD` by running this same `GET` view, so the DNS
+        lookup is performed. The status and headers match `GET`. The body is empty.
+      parameters: *resolve-parameters
+      responses:
+        "200":
+          $ref: "#/components/responses/ResolveHeadOk"
+        "400":
+          $ref: "#/components/responses/JsonError"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+    post: &resolve-post
+      tags: [Resolution]
+      operationId: resolvePost
+      summary: Resolve a DNS name from a form body or a DNS wire body
+      description: |
+        Same lookup as `GET`. A form body wins over the query string. A content
+        type of exactly `application/dns-message` wins over both. With neither a
+        wire body nor form fields, the query string is used, so a `POST` with
+        only a query string is valid.
+      parameters: *resolve-parameters
+      requestBody:
+        required: false
+        description: |
+          Optional. Leave the body out when the lookup is taken from the query
+          string. Send `application/dns-message` for a wire lookup, or a form
+          body for a JSON lookup.
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: "#/components/schemas/JsonQueryForm"
+            examples:
+              address:
+                summary: Form fields for an A lookup
+                value:
+                  name: example.com
+                  type: A
+          multipart/form-data:
+            schema:
+              $ref: "#/components/schemas/JsonQueryForm"
+          application/dns-message:
+            schema:
+              $ref: "#/components/schemas/DnsWireMessage"
+      responses: *resolve-responses
+
+    options: &resolve-options
+      tags: [Resolution]
+      operationId: resolveOptions
+      summary: List the methods allowed on this path
+      description: |
+        Flask's automatic `OPTIONS` response. The DNS lookup does not run.
+        The body is empty and `Content-Type` is `text/html; charset=utf-8`.
+      responses:
+        "200":
+          description: Methods the route accepts.
+          headers:
+            Allow:
+              description: |
+                Methods registered for this path. The observed value is
+                `POST, OPTIONS, HEAD, GET`. The order is Flask's and is not significant.
+              schema:
+                type: string
+              example: "POST, OPTIONS, HEAD, GET"
+          content:
+            text/html:
+              schema:
+                type: string
+                maxLength: 0
+
+  /dns/api/v1.0/resolv:
+    description: *resolve-description
+    get:
+      <<: *resolve-get
+      operationId: resolveV1Get
+    head:
+      <<: *resolve-head
+      operationId: resolveV1Head
+    post:
+      <<: *resolve-post
+      operationId: resolveV1Post
+    options:
+      <<: *resolve-options
+      operationId: resolveV1Options
+
+  /:
+    get: &welcome-get
+      tags: [Service]
+      operationId: welcomeGet
+      summary: Welcome string
+      description: Returns the fixed welcome string for the service root.
+      responses:
+        "200":
+          $ref: "#/components/responses/Welcome"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+    head: &welcome-head
+      tags: [Service]
+      operationId: welcomeHead
+      summary: Welcome string headers
+      description: |
+        Flask runs the `GET` view and discards the body. `Content-Type` is
+        `text/html; charset=utf-8` and `Content-Length` is the length of
+        `Welcome to the DNS/API` (22).
+      responses:
+        "200":
+          description: Empty body. Headers match `GET`.
+          headers:
+            Content-Length:
+              description: Byte length of the `GET` body.
+              schema:
+                type: integer
+                const: 22
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+    options: &welcome-options
+      tags: [Service]
+      operationId: welcomeOptions
+      summary: List the methods allowed on the service root
+      description: |
+        Flask's automatic `OPTIONS` response. The body is empty and
+        `Content-Type` is `text/html; charset=utf-8`.
+      responses:
+        "200":
+          description: Methods the route accepts.
+          headers:
+            Allow:
+              description: |
+                The observed value is `OPTIONS, HEAD, GET`. The order is Flask's
+                and is not significant.
+              schema:
+                type: string
+          content:
+            text/html:
+              schema:
+                type: string
+                maxLength: 0
+
+  /dns/api/v1.0/:
+    get: &welcome-v1-get
+      tags: [Service]
+      operationId: welcomeV1Get
+      summary: Welcome string for v1.0
+      description: |
+        Returns the fixed v1.0 welcome string. The route is registered with the
+        trailing slash. `GET`, `HEAD` and `OPTIONS` on `/dns/api/v1.0` (no slash)
+        receive a 308 redirect here. Any other method on the no-slash path does
+        not match that redirect and is Flask's HTML 404.
+      responses:
+        "200":
+          $ref: "#/components/responses/WelcomeV1"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+    head: &welcome-v1-head
+      tags: [Service]
+      operationId: welcomeV1Head
+      summary: v1.0 welcome headers
+      description: |
+        Flask runs the `GET` view and discards the body. `Content-Length` is the
+        length of `Welcome to the DNS/API v1.0` (27).
+      responses:
+        "200":
+          description: Empty body. Headers match `GET`.
+          headers:
+            Content-Length:
+              description: Byte length of the `GET` body.
+              schema:
+                type: integer
+                const: 27
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+    options: &welcome-v1-options
+      tags: [Service]
+      operationId: welcomeV1Options
+      summary: List the methods allowed on the v1.0 welcome path
+      description: |
+        Flask's automatic `OPTIONS` response. The body is empty and
+        `Content-Type` is `text/html; charset=utf-8`.
+      responses:
+        "200":
+          description: Methods the route accepts.
+          headers:
+            Allow:
+              description: |
+                The observed value is `OPTIONS, HEAD, GET`. The order is Flask's
+                and is not significant.
+              schema:
+                type: string
+          content:
+            text/html:
+              schema:
+                type: string
+                maxLength: 0
+
+  /dns/api/v1.0:
+    description: |
+      Slash-less alias of the v1.0 welcome path. Flask's `strict_slashes`
+      redirect applies to the methods that route allows.
+    get:
+      tags: [Service]
+      operationId: welcomeV1RedirectGet
+      summary: Redirect to the slashed v1.0 welcome path
+      responses:
+        "308":
+          $ref: "#/components/responses/RedirectToV1"
+    head:
+      tags: [Service]
+      operationId: welcomeV1RedirectHead
+      summary: Redirect headers for the slashed v1.0 welcome path
+      description: Same 308 redirect as `GET`. The body is empty.
+      responses:
+        "308":
+          $ref: "#/components/responses/RedirectToV1"
+    options:
+      tags: [Service]
+      operationId: welcomeV1RedirectOptions
+      summary: Redirect OPTIONS to the slashed v1.0 welcome path
+      description: |
+        `OPTIONS` matches the welcome route, so Flask redirects it. The lookup
+        and welcome views do not run.
+      responses:
+        "308":
+          $ref: "#/components/responses/RedirectToV1"
+
+components:
+  parameters:
+    name:
+      name: name
+      in: query
+      required: false
+      description: &doc-name |
+        Name to look up. Required for a JSON lookup: if the parameter is absent
+        the response is HTTP 400 with `error` equal to `'name' parameter is missing`.
+        An empty value is HTTP 400 with `error` equal to
+        `'name' parameter is not a valid FQDN`. Ignored for a wire request.
+
+        Characters in U+0000 to U+00FF are turned back into bytes and decoded as
+        UTF-8. That repairs a UTF-8 name which was mis-read as Latin-1. If those
+        bytes are not UTF-8, the original text is kept. Characters above U+00FF
+        are kept as entered. The text is then converted to punycode (A-labels)
+        with the `idna` library. If that conversion fails, or the result fails
+        the host check, the response is the FQDN error above.
+
+        The host check accepts `.` and otherwise requires DNS labels of letters,
+        digits and hyphens. Each label is 1 to 63 characters and starts and ends
+        with a letter or digit. A label may contain `--`. The whole name is at
+        most 253 characters, or 254 when it ends with a dot. A final dot is
+        optional. The check is case-insensitive. Underscores, spaces, `*` and
+        empty labels are rejected, so a service name such as `_sip._tcp.example.com`
+        and a wildcard are rejected.
+
+        The JSON response spells the name in absolute presentation form, with a
+        trailing dot, in punycode when the name is an internationalised name.
+      schema:
+        type: string
+      examples:
+        ascii:
+          value: example.com
+        absolute:
+          value: example.com.
+        international:
+          value: bücher.example
+        root:
+          value: "."
+
+    type:
+      name: type
+      in: query
+      required: false
+      description: &doc-type |
+        DNS RR type. When the parameter is omitted, the query uses type 1 (`A`).
+        Ignored for a wire request.
+
+        A value for which Python `str.isdigit` is true is parsed with `int` and
+        must be from 1 to 65534 inclusive. `0` and `65535` (and anything larger)
+        are HTTP 400 with `error` equal to `'type' parameter is out of range (N)`
+        where `N` is that integer. A digit string that `int` then rejects (for
+        example a string of non-ASCII digits) is an HTML 500.
+
+        Any other value is read with `dns.rdatatype.from_text`, so mnemonics
+        such as `A`, `AAAA`, `TXT`, `ANY` and `TYPE65534` work, in any case.
+        A value it rejects is HTTP 400 with `error` equal to
+        `'type' parameter VALUE is not a known RR name - MESSAGE`, where
+        `MESSAGE` is the dnspython exception text. For an unknown mnemonic that
+        text is `DNS resource record type is unknown.` An empty string takes
+        this path. Surrounding spaces are not stripped.
+
+        This check runs before the `servers` and `name` checks.
+      schema:
+        type: string
+      examples:
+        mnemonic:
+          value: A
+        numeric:
+          value: "1"
+
+    servers:
+      name: servers
+      in: query
+      required: false
+      description: &doc-servers |
+        **Extension.** Comma-separated DNS servers to query. When the parameter
+        is omitted, the process default is used: `DOH_SERVERS` if that
+        environment variable was set at startup, otherwise `8.8.8.8,8.8.4.4`.
+        Ignored for a wire request, which always uses the process default.
+
+        Each token is an IPv4 address or a hostname, optionally with a single
+        `:port` suffix. The port must be an integer from 1 to 65535; the
+        default port is 53. Any other colon form, including an IPv6 address,
+        port `0` and a port above 65535, is rejected. Tokens are not trimmed
+        and an empty token is rejected. A rejected token is HTTP 400 with
+        `error` equal to `Bad server specification 'TOKEN'`, including the
+        quotes and the token text.
+
+        A hostname that passes the same host check as `name` is resolved with
+        `socket.gethostbyname` to one IPv4 address. If that lookup raises, the
+        view does not catch it and the client receives Flask's HTML 500 page.
+
+        The query is sent to every server. The JSON `Responder` is the peer of
+        the first reply whose DNS request id matches.
+
+        The exact value `icann-root` (the whole parameter, not one entry in a
+        list) is an alias. On each request, if `LOCAL_ICANN_ROOT` is set, that
+        comma-separated value is used instead. Otherwise two distinct names are
+        chosen at random from `d.root-servers.net.`, `f.root-servers.net.`,
+        `j.root-servers.net.` and `k.root-servers.net.`. Those names then go
+        through the same address and port checks. The HTTP view resolves the
+        alias to addresses before it calls the resolver, so a request with RD
+        set (the default) is still sent. The resolver object, used from the
+        command-line wrapper, rejects `icann-root` when RD is set; that guard
+        does not run on this HTTP path. Pass `rd=0` for a non-recursive query.
+      schema:
+        type: string
+      examples:
+        google:
+          value: 8.8.8.8,8.8.4.4
+        withPort:
+          value: 192.0.2.53:5353
+        rootAlias:
+          value: icann-root
+
+    ct:
+      name: ct
+      in: query
+      required: false
+      description: &doc-ct |
+        **Divergence.** Accepted on a JSON lookup and then unused. The Google
+        JSON API uses `ct` to choose the response content type. This view parses
+        the value with Python `int` and does not read it again. It does not
+        change the response `Content-Type`, and it is not copied onto the DNS
+        query. Text that `int` rejects, including `application/dns-message`, is
+        treated as the default `0`. The wire content type is selected only by
+        the request `Content-Type` header, as described on the path.
+      schema:
+        type: string
+        default: "0"
+      example: "0"
+
+    cd:
+      name: cd
+      in: query
+      required: false
+      description: &doc-cd |
+        **Divergence.** Parsed with Python `int`. The default is `0`, and text
+        that `int` rejects (including `true` and `false`) is treated as `0`.
+        A non-zero integer sets the EDNS DNSSEC OK (DO) bit on the upstream
+        query and includes base64 `rdata` on each JSON resource record. The
+        parameter does not set the DNS header Checking Disabled bit. Ignored
+        for a wire request. On a wire request, header bit `0x0040` is what
+        turns the DO bit on.
+      schema:
+        type: integer
+        default: 0
+      examples:
+        off:
+          value: 0
+        dnssec:
+          value: 1
+
+    do:
+      name: do
+      in: query
+      required: false
+      description: &doc-do |
+        Parsed with Python `int`. The default is `0`, and text that `int`
+        rejects is treated as `0`. A non-zero integer sets the EDNS DNSSEC OK
+        (DO) bit on the upstream query and includes base64 `rdata` on each JSON
+        resource record. Ignored for a wire request.
+      schema:
+        type: integer
+        default: 0
+      examples:
+        off:
+          value: 0
+        dnssec:
+          value: 1
+
+    rd:
+      name: rd
+      in: query
+      required: false
+      description: &doc-rd |
+        **Extension.** Recursion desired, parsed with Python `int`. The default
+        stored by the view is `256` (`0x0100`), which is the RD flag mask, and
+        text that `int` rejects is treated as that default. The upstream RD bit
+        is cleared only when the converted integer is `0`. Every other integer,
+        including `1` and `-1`, leaves RD set. The integer is not copied into
+        the DNS header as a flag word. Ignored for a wire request, which always
+        sends RD set.
+      schema:
+        type: integer
+        default: 256
+      examples:
+        recursive:
+          value: 1
+        iterative:
+          value: 0
+
+    dnssec:
+      name: dnssec
+      in: query
+      required: false
+      description: &doc-dnssec |
+        **Extension.** Parsed with Python `int`. The default is `0`, and text
+        that `int` rejects is treated as `0`. A non-zero integer sets the EDNS
+        DNSSEC OK (DO) bit on the upstream query and includes base64 `rdata` on
+        each JSON resource record, the same effect as a non-zero `do` or `cd`.
+        Ignored for a wire request.
+      schema:
+        type: integer
+        default: 0
+      examples:
+        off:
+          value: 0
+        on:
+          value: 1
+
+    raw:
+      name: raw
+      in: query
+      required: false
+      description: &doc-raw |
+        **Extension.** When true, each JSON object in `Answer`, `Authority` and
+        `Additional` gains `rdata`, the standard base64 of that RDATA in wire
+        form. The value is passed through Python `bool`. Any non-empty string is
+        true, including `false`, `0`, `no` and a string of spaces. An empty
+        string is false. Omitting the parameter is false. A non-zero `cd`, `do`
+        or `dnssec` forces `rdata` on even when `raw` is false. Ignored for a
+        wire request, whose response is the DNS message itself.
+      schema:
+        type: string
+        default: ""
+      examples:
+        enabled:
+          value: "1"
+        disabled:
+          value: ""
+
+  schemas:
+    JsonQueryForm:
+      type: object
+      description: |
+        Form fields for a JSON lookup. Names, defaults and validation match the
+        query parameters. Unknown fields are ignored.
+      properties:
+        name:
+          type: string
+          description: *doc-name
+        type:
+          type: string
+          description: *doc-type
+        servers:
+          type: string
+          description: *doc-servers
+        ct:
+          type: string
+          default: "0"
+          description: *doc-ct
+        cd:
+          type: integer
+          default: 0
+          description: *doc-cd
+        do:
+          type: integer
+          default: 0
+          description: *doc-do
+        rd:
+          type: integer
+          default: 256
+          description: *doc-rd
+        dnssec:
+          type: integer
+          default: 0
+          description: *doc-dnssec
+        raw:
+          type: string
+          default: ""
+          description: *doc-raw
+      examples:
+        - name: example.com
+          type: A
+          raw: "1"
+
+    DnsWireMessage:
+      type: string
+      contentMediaType: application/dns-message
+      description: |
+        A DNS message in wire format. The view reads the first question's name
+        and type, builds a new query as described on `/resolv`, and returns the
+        upstream message with the client's DNS request id copied into the first
+        two bytes.
+
+    DnsJsonResponse:
+      type: object
+      additionalProperties: false
+      description: |
+        JSON lookup result. Keys are sorted alphabetically on the wire.
+        HTTP 200 carries this object for every DNS RCODE, including
+        `NXDOMAIN` and `SERVFAIL`.
+      required:
+        - AA
+        - AD
+        - Additional
+        - Answer
+        - Authority
+        - CD
+        - QR
+        - Question
+        - RA
+        - RD
+        - Responder
+        - Status
+        - TC
+      properties:
+        QR:
+          type: boolean
+          const: true
+          description: |
+            **Extension.** Header bit `0x8000`. A 200 response has already
+            dropped any reply where this bit was clear, so the value is true.
+        AA:
+          type: boolean
+          description: "**Extension.** Header bit `0x0400` (authoritative answer)."
+        TC:
+          type: boolean
+          description: |
+            Header bit `0x0200` (truncated) on the message that was decoded.
+            After a TCP follow-up this is the TCP message, whose TC bit is clear.
+        RD:
+          type: boolean
+          description: Header bit `0x0100` (recursion desired) on the decoded reply.
+        RA:
+          type: boolean
+          description: Header bit `0x0080` (recursion available) on the decoded reply.
+        AD:
+          type: boolean
+          description: Header bit `0x0020` (authenticated data) on the decoded reply.
+        CD:
+          type: boolean
+          description: |
+            **Divergence.** True when header bit `0x0040` is set. That is the
+            mask in `DNS_FLAGS`. Bit `0x0010`, Checking Disabled in RFC 1035,
+            is not copied into this property. A reply with only bit `0x0010`
+            set is reported with `CD` false. A reply with only bit `0x0040`
+            set is reported with `CD` true.
+        Status:
+          type: integer
+          description: DNS RCODE from the decoded reply.
+          examples:
+            - 0
+            - 3
+        Status Name:
+          $ref: "#/components/schemas/StatusName"
+        Question:
+          type: array
+          description: |
+            Question section of the decoded reply. The query this service sends
+            has one question, in class `IN`. `TTL` is copied from the decoded
+            question and is `0` for that query.
+          items:
+            $ref: "#/components/schemas/QuestionRecord"
+        Answer:
+          type: array
+          description: |
+            Answer section. One object per RDATA, in the order the decoded
+            section yields them. Empty when the reply has no answers.
+          items:
+            $ref: "#/components/schemas/ResourceRecord"
+        Authority:
+          type: array
+          description: Authority section, one object per RDATA. Empty when the reply has none.
+          items:
+            $ref: "#/components/schemas/ResourceRecord"
+        Additional:
+          type: array
+          description: |
+            Additional section, one object per RDATA left on the decoded
+            message. Empty when none remain. With dnspython 2.6 the EDNS OPT
+            record is lifted out of this section before encoding, so it does
+            not appear here. The encoder walks `message.additional` only.
+          items:
+            $ref: "#/components/schemas/ResourceRecord"
+        Responder:
+          type: string
+          pattern: "^[0-9]{1,3}(\\.[0-9]{1,3}){3}:[0-9]+$"
+          description: |
+            **Extension.** IPv4 address and port of the peer whose reply was
+            used, joined with a colon (`192.0.2.53:53`). The socket is IPv4.
+            After a TCP follow-up this is that TCP peer.
+          examples:
+            - 8.8.8.8:53
+
+    QuestionRecord:
+      type: object
+      additionalProperties: false
+      required: [name, TTL, type, typename]
+      properties:
+        name:
+          type: string
+          description: Absolute presentation form of the question name, from dnspython `to_text()`.
+          examples:
+            - example.com.
+        TTL:
+          type: integer
+          description: |
+            **Extension.** TTL copied from the question RR. `0` for the query this service sends.
+          examples:
+            - 0
+        type:
+          type: integer
+          description: RR type number.
+          examples:
+            - 1
+        typename:
+          type: string
+          description: |
+            **Extension.** RR type mnemonic from dnspython `to_text`, such as `A` or `TYPE65534`.
+          examples:
+            - A
+
+    ResourceRecord:
+      type: object
+      additionalProperties: false
+      required: [name, data, TTL, type, typename]
+      properties:
+        name:
+          type: string
+          description: Owner name in absolute presentation form.
+          examples:
+            - example.com.
+        data:
+          type: string
+          description: |
+            Presentation text of this RDATA from dnspython `to_text()`. An A
+            record is a dotted IPv4 address. An MX record looks like
+            `10 mail.example.com.`. A TXT record includes the presentation
+            quotes, for example `"hello world"`.
+          examples:
+            - 192.0.2.10
+        TTL:
+          type: integer
+          description: Record TTL in seconds.
+          examples:
+            - 300
+        type:
+          type: integer
+          description: RR type number.
+          examples:
+            - 1
+        typename:
+          type: string
+          description: "**Extension.** RR type mnemonic from dnspython `to_text`."
+          examples:
+            - A
+        rdata:
+          type: string
+          contentEncoding: base64
+          description: |
+            **Extension.** Standard base64, with no line breaks, of this RDATA
+            in wire form (`to_wire()`). Present when `raw` is true or when
+            `cd`, `do` or `dnssec` is a non-zero integer. Absent otherwise.
+            The address `192.0.2.10` encodes as `wAACCg==`.
+          examples:
+            - wAACCg==
+
+    StatusName:
+      type: array
+      minItems: 2
+      maxItems: 2
+      prefixItems:
+        - type: string
+          description: Short RCODE mnemonic.
+        - type: string
+          description: Fixed explanatory sentence from this service.
+      unevaluatedItems: false
+      description: |
+        **Extension.** Present only when `Status` is 0 through 9. Omitted for
+        every other RCODE. The pairs are:
+
+        | Status | First element | Second element |
+        | --- | --- | --- |
+        | 0 | `NOERROR` | `DNS Query completed successfully` |
+        | 1 | `FORMERR` | `DNS Query Format Error` |
+        | 2 | `SERVFAIL` | `Server failed to complete the DNS request` |
+        | 3 | `NXDOMAIN` | `Domain name does not exist` |
+        | 4 | `NOTIMP` | `Function not implemented` |
+        | 5 | `REFUSED` | `The server refused to answer for the query` |
+        | 6 | `YXDOMAIN` | `Name that should not exist, does exist` |
+        | 7 | `XRRSET` | `RRset that should not exist, does exist` |
+        | 8 | `NOTAUTH` | `Server not authoritative for the zone` |
+        | 9 | `NOTZONE` | `Name not in zone` |
+      examples:
+        - ["NOERROR", "DNS Query completed successfully"]
+        - ["NXDOMAIN", "Domain name does not exist"]
+
+    ErrorBody:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: string
+          description: |
+            Human-readable failure. Stable texts produced by the view:
+
+            - `'name' parameter is missing`
+            - `'name' parameter is not a valid FQDN`
+            - `'type' parameter is out of range (N)`
+            - `'type' parameter VALUE is not a known RR name - MESSAGE`
+            - `Bad server specification 'TOKEN'`
+            - `No valid answer received`
+
+            When syslog recording is enabled and fails, `error` is the exception
+            message instead. The body is compact JSON with a trailing newline.
+      examples:
+        - error: "'name' parameter is missing"
+
+    HtmlPage:
+      type: string
+      contentMediaType: text/html
+      description: |
+        Flask's built-in HTML error or redirect page. `Content-Type` is
+        `text/html; charset=utf-8`. The wording is Flask's, not a template in
+        this repository.
+
+  responses:
+    ResolveOk:
+      description: |
+        A DNS reply. `Content-Type` is `application/json` unless the request
+        `Content-Type` was exactly `application/dns-message`, in which case it
+        is `application/dns-message` and the body is the upstream DNS message
+        with the client's DNS request id in the first two bytes.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/DnsJsonResponse"
+          examples:
+            address:
+              summary: A record for example.com
+              value:
+                AA: false
+                AD: false
+                Additional: []
+                Answer:
+                  - TTL: 300
+                    data: 192.0.2.10
+                    name: example.com.
+                    type: 1
+                    typename: A
+                Authority: []
+                CD: false
+                QR: true
+                Question:
+                  - TTL: 0
+                    name: example.com.
+                    type: 1
+                    typename: A
+                RA: true
+                RD: true
+                Responder: 8.8.8.8:53
+                Status: 0
+                Status Name:
+                  - NOERROR
+                  - DNS Query completed successfully
+                TC: false
+            rawRdata:
+              summary: "Extension: base64 rdata on each record"
+              description: |
+                Returned when `raw` is a non-empty string, or when `cd`, `do`
+                or `dnssec` is a non-zero integer. `192.0.2.10` is `wAACCg==`.
+              value:
+                AA: false
+                AD: false
+                Additional: []
+                Answer:
+                  - TTL: 300
+                    data: 192.0.2.10
+                    name: example.com.
+                    rdata: wAACCg==
+                    type: 1
+                    typename: A
+                Authority: []
+                CD: false
+                QR: true
+                Question:
+                  - TTL: 0
+                    name: example.com.
+                    type: 1
+                    typename: A
+                RA: true
+                RD: true
+                Responder: 8.8.8.8:53
+                Status: 0
+                Status Name:
+                  - NOERROR
+                  - DNS Query completed successfully
+                TC: false
+            nxdomain:
+              summary: DNS NXDOMAIN, still HTTP 200
+              value:
+                AA: false
+                AD: false
+                Additional: []
+                Answer: []
+                Authority: []
+                CD: false
+                QR: true
+                Question:
+                  - TTL: 0
+                    name: example.com.
+                    type: 1
+                    typename: A
+                RA: false
+                RD: true
+                Responder: 8.8.8.8:53
+                Status: 3
+                Status Name:
+                  - NXDOMAIN
+                  - Domain name does not exist
+                TC: false
+            rcodeWithoutMnemonic:
+              summary: "Extension: RCODE outside 0-9 omits Status Name"
+              value:
+                AA: false
+                AD: false
+                Additional: []
+                Answer: []
+                Authority: []
+                CD: false
+                QR: true
+                Question:
+                  - TTL: 0
+                    name: example.com.
+                    type: 1
+                    typename: A
+                RA: false
+                RD: true
+                Responder: 8.8.8.8:53
+                Status: 10
+                TC: false
+            sections:
+              summary: Authority and Additional, with CD reported from bit 0x0040
+              description: |
+                `CD` is true in this example because the decoded header had bit
+                `0x0040` set. `rdata` is present because the request asked for it.
+              value:
+                AA: true
+                AD: true
+                Additional:
+                  - TTL: 300
+                    data: 192.0.2.20
+                    name: ns.example.com.
+                    rdata: wAACFA==
+                    type: 1
+                    typename: A
+                Answer:
+                  - TTL: 300
+                    data: 192.0.2.10
+                    name: example.com.
+                    rdata: wAACCg==
+                    type: 1
+                    typename: A
+                Authority:
+                  - TTL: 300
+                    data: ns.example.com.
+                    name: example.com.
+                    rdata: Am5zB2V4YW1wbGUDY29tAA==
+                    type: 2
+                    typename: NS
+                CD: true
+                QR: true
+                Question:
+                  - TTL: 0
+                    name: example.com.
+                    type: 1
+                    typename: A
+                RA: true
+                RD: true
+                Responder: 192.0.2.53:53
+                Status: 0
+                Status Name:
+                  - NOERROR
+                  - DNS Query completed successfully
+                TC: false
+        application/dns-message:
+          schema:
+            $ref: "#/components/schemas/DnsWireMessage"
+
+    ResolveHeadOk:
+      description: |
+        Empty body. `Content-Type` and `Content-Length` match the `GET` response
+        for the same request, including the trailing newline of a JSON body.
+        The DNS lookup has been performed.
+      headers:
+        Content-Type:
+          description: |
+            `application/json`, or `application/dns-message` when the request
+            content type was exactly `application/dns-message`.
+          schema:
+            type: string
+        Content-Length:
+          description: Byte length of the body `GET` would have sent.
+          schema:
+            type: integer
+
+    JsonError:
+      description: |
+        The request was rejected, or no acceptable DNS reply arrived. The body
+        is JSON even when the request was a wire message, provided the wire
+        message parsed far enough to reach these checks. Parse failures are
+        HTTP 500.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorBody"
+          examples:
+            missingName:
+              summary: JSON lookup with no name
+              value:
+                error: "'name' parameter is missing"
+            badName:
+              summary: Name failed the host check
+              value:
+                error: "'name' parameter is not a valid FQDN"
+            badType:
+              summary: Unknown RR mnemonic
+              value:
+                error: "'type' parameter NOTATYPE is not a known RR name - DNS resource record type is unknown."
+            typeRange:
+              summary: Numeric type outside 1..65534
+              value:
+                error: "'type' parameter is out of range (65535)"
+            badServer:
+              summary: Server token failed validation
+              value:
+                error: "Bad server specification '2001:db8::1'"
+            noAnswer:
+              summary: No reply with a matching request id and the QR bit set
+              value:
+                error: "No valid answer received"
+
+    MethodNotAllowed:
+      description: |
+        The method is not registered on this path. Flask's HTML page.
+        `Allow` lists the methods that are registered. Its order is not significant.
+      headers:
+        Allow:
+          description: Methods this path accepts.
+          schema:
+            type: string
+      content:
+        text/html:
+          schema:
+            $ref: "#/components/schemas/HtmlPage"
+          example: |
+            <!doctype html>
+            <html lang=en>
+            <title>405 Method Not Allowed</title>
+            <h1>Method Not Allowed</h1>
+            <p>The method is not allowed for the requested URL.</p>
+
+    InternalError:
+      description: |
+        An exception the view does not catch. The body is Flask's HTML 500 page.
+        Cases the view leaves uncaught include a wire body `dns.message.from_wire`
+        rejects, a wire message with an empty question section, a `type` for
+        which `str.isdigit` is true when `int` then raises, a `servers` hostname
+        that passes the host check and then fails `socket.gethostbyname`, and a
+        TCP follow-up that fails to connect or returns a short message.
+        Any other uncaught exception is returned the same way.
+      content:
+        text/html:
+          schema:
+            $ref: "#/components/schemas/HtmlPage"
+          example: |
+            <!doctype html>
+            <html lang=en>
+            <title>500 Internal Server Error</title>
+            <h1>Internal Server Error</h1>
+            <p>The server encountered an internal error and was unable to complete your request. Either the server is overloaded or there is an error in the application.</p>
+
+    Welcome:
+      description: |
+        The body is exactly `Welcome to the DNS/API`, with no trailing newline.
+        `Content-Type` is `text/html; charset=utf-8` because that is Flask's
+        default mimetype for a returned string.
+      content:
+        text/html:
+          schema:
+            type: string
+            const: "Welcome to the DNS/API"
+          examples:
+            welcome:
+              summary: Service root
+              value: "Welcome to the DNS/API"
+
+    WelcomeV1:
+      description: |
+        The body is exactly `Welcome to the DNS/API v1.0`, with no trailing newline.
+        `Content-Type` is `text/html; charset=utf-8`.
+      content:
+        text/html:
+          schema:
+            type: string
+            const: "Welcome to the DNS/API v1.0"
+          examples:
+            welcome:
+              summary: v1.0 root
+              value: "Welcome to the DNS/API v1.0"
+
+    RedirectToV1:
+      description: |
+        Permanent redirect to the same path with a trailing slash. Flask builds
+        an absolute `Location` from the request host. The body is Flask's HTML
+        redirect page (`text/html; charset=utf-8`).
+      headers:
+        Location:
+          description: Absolute URL of `/dns/api/v1.0/`.
+          schema:
+            type: string
+            format: uri
+          example: http://127.0.0.1:5000/dns/api/v1.0/
+      content:
+        text/html:
+          schema:
+            $ref: "#/components/schemas/HtmlPage"
+          example: |
+            <!doctype html>
+            <html lang=en>
+            <title>Redirecting...</title>
+            <h1>Redirecting...</h1>
+            <p>You should be redirected automatically to the target URL: <a href="http://127.0.0.1:5000/dns/api/v1.0/">http://127.0.0.1:5000/dns/api/v1.0/</a>. If not, click the link.
