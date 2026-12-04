@@ -68,3 +68,24 @@ jobs:
           echo "The container did not answer on port 80" >&2
           docker logs doh-ci >&2 || true
           exit 1
+
+  openapi:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate the OpenAPI document
+        run: |
+          python3 -m pip install openapi-spec-validator==0.9.0
+          python3 -m openapi_spec_validator openapi.yaml
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Lint the OpenAPI document
+        run: npx --yes @redocly/cli@2.87.0 lint --config redocly.yaml openapi.yaml

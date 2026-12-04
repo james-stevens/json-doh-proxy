@@ -8,6 +8,11 @@ It supports both the binary and JSON formats of DoH. To use the binary interface
 otherwise it will defaul to assuming you are using JSON.
 
 
+# API specification
+
+[openapi.yaml](openapi.yaml) is an OpenAPI 3.1 description of this HTTP API, taken from the Flask views and the resolver. It lists each path, the status codes, and the parameters and JSON fields that go beyond the usual Google JSON DoH shape.
+
+
 # Additional Options
 
 In addition to the [Google Supported Parameters](https://developers.google.com/speed/public-dns/docs/doh/json#supported_parameters)

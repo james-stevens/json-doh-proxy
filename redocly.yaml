@@ -1,0 +1,11 @@
+extends:
+  - recommended
+
+rules:
+  # `/dns/api/v1.0/` is registered with the trailing slash. Dropping it would
+  # describe a different path from the one Flask serves.
+  no-path-trailing-slash: off
+  # OPTIONS returns 200 and the slash-less welcome path returns 308.
+  # Those operations have no 2xx or 4xx body to add without inventing one.
+  operation-2xx-response: off
+  operation-4xx-response: off
